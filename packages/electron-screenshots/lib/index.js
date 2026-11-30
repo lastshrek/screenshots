@@ -428,9 +428,12 @@ var Screenshots = /** @class */ (function (_super) {
                         if (!(validCaptures.length === 0)) return [3 /*break*/, 3];
                         event_2 = new event_1.default();
                         this.emit('captureFailed', event_2, displays);
-                        this.captureSettled = true;
+                        // 不要先置 captureSettled：endCapture 见该标志会提前返回，
+                        // 跳过 ESC 注销与临时文件清理，导致下次截图无法用 ESC 取消。
                         return [4 /*yield*/, this.endCapture(seq)];
                     case 2:
+                        // 不要先置 captureSettled：endCapture 见该标志会提前返回，
+                        // 跳过 ESC 注销与临时文件清理，导致下次截图无法用 ESC 取消。
                         _a.sent();
                         return [2 /*return*/];
                     case 3:
@@ -1229,7 +1232,7 @@ var Screenshots = /** @class */ (function (_super) {
                             return size.width > 1 && size.height > 1;
                         };
                         processDisplay = function (display) { return __awaiter(_this, void 0, void 0, function () {
-                            var displayWidth, displayHeight, displayIndex, source, tempDir, tempFile, convertStart, nativeUrl;
+                            var displayWidth, displayHeight, displayIndex, source, sizeMatches, tempDir, tempFile, convertStart, nativeUrl;
                             return __generator(this, function (_a) {
                                 switch (_a.label) {
                                     case 0:
@@ -1246,16 +1249,19 @@ var Screenshots = /** @class */ (function (_super) {
                                             source = sources.find(function (item) { return isSourceValid(item)
                                                 && item.id.startsWith("screen:".concat(display.id, ":")); });
                                         }
-                                        // 3. 尺寸匹配：仅当来源数量与屏幕数量一致时按尺寸找，避免误配
-                                        //    允许几像素误差（缩放/混合 DPI 下可能有偏差）
+                                        // 3. 尺寸匹配兜底：同分辨率多屏下尺寸无法区分来源，
+                                        //    只有尺寸匹配且未被其它屏占用的源恰好一个时才使用；
+                                        //    多个候选时拒绝匹配，交给 Win7 原生采集兜底，避免串屏。
                                         if (!source && sources.length >= displays.length) {
-                                            source = sources.find(function (item) {
-                                                if (!isSourceValid(item))
+                                            sizeMatches = sources.filter(function (item) {
+                                                if (!isSourceValid(item) || usedSourceRefs.has(item))
                                                     return false;
                                                 var size = item.thumbnail.getSize();
                                                 return Math.abs(size.width - displayWidth) <= 4
                                                     && Math.abs(size.height - displayHeight) <= 4;
                                             });
+                                            if (sizeMatches.length === 1)
+                                                source = sizeMatches[0];
                                         }
                                         // 不匹配就不使用——宁可走 fallback，也不把别的屏的图贴到这块屏。
                                         if (source) {
@@ -1418,13 +1424,14 @@ var Screenshots = /** @class */ (function (_super) {
          * SAVE事件
          */
         electron_1.ipcMain.on('SCREENSHOTS:save', function (e, buffer, data) { return __awaiter(_this, void 0, void 0, function () {
-            var saveToken, event, win, notifyResult, time, year, month, date, hours, minutes, seconds, milliseconds, canceled, filePath, result, err_6, err_7;
+            var saveSeq, saveToken, event, win, notifyResult, time, year, month, date, hours, minutes, seconds, milliseconds, canceled, filePath, result, err_6, err_7;
             var _this = this;
             return __generator(this, function (_a) {
                 switch (_a.label) {
                     case 0:
                         if (this.captureSettled)
                             return [2 /*return*/];
+                        saveSeq = this.captureSeq;
                         this.saveSeq += 1;
                         saveToken = this.saveSeq;
                         this.logger('SCREENSHOTS:save buffer.length %d, data: %o', buffer.length, data);
@@ -1479,7 +1486,8 @@ var Screenshots = /** @class */ (function (_super) {
                         this.logger('[Save] showSaveDialog failed:', err_6);
                         return [3 /*break*/, 4];
                     case 4:
-                        if (win.isDestroyed()) {
+                        // 文件选择期间可能已开始新一轮截图：旧保存不再回传结果或关闭窗口。
+                        if (saveSeq !== this.captureSeq || this.captureSettled || win.isDestroyed()) {
                             this.emit('afterSave', new event_1.default(), buffer, data, false);
                             notifyResult(false);
                             return [2 /*return*/];
@@ -1504,9 +1512,13 @@ var Screenshots = /** @class */ (function (_super) {
                         notifyResult(false);
                         return [2 /*return*/];
                     case 8:
+                        // 写文件期间可能已开始新一轮：只结束保存开始时那一轮，且不回传旧结果。
+                        if (saveSeq !== this.captureSeq || this.captureSettled) {
+                            return [2 /*return*/];
+                        }
                         this.emit('afterSave', new event_1.default(), buffer, data, true);
                         notifyResult(true);
-                        this.endCapture(this.captureSeq);
+                        this.endCapture(saveSeq);
                         return [2 /*return*/];
                 }
             });

@@ -383,7 +383,8 @@ export default class Screenshots extends Events {
     if (validCaptures.length === 0) {
       const event = new Event();
       this.emit('captureFailed', event, displays);
-      this.captureSettled = true;
+      // 不要先置 captureSettled：endCapture 见该标志会提前返回，
+      // 跳过 ESC 注销与临时文件清理，导致下次截图无法用 ESC 取消。
       await this.endCapture(seq);
       return;
     }
@@ -1175,15 +1176,17 @@ export default class Screenshots extends Events {
           && item.id.startsWith(`screen:${display.id}:`));
       }
 
-      // 3. 尺寸匹配：仅当来源数量与屏幕数量一致时按尺寸找，避免误配
-      //    允许几像素误差（缩放/混合 DPI 下可能有偏差）
+      // 3. 尺寸匹配兜底：同分辨率多屏下尺寸无法区分来源，
+      //    只有尺寸匹配且未被其它屏占用的源恰好一个时才使用；
+      //    多个候选时拒绝匹配，交给 Win7 原生采集兜底，避免串屏。
       if (!source && sources.length >= displays.length) {
-        source = sources.find((item) => {
-          if (!isSourceValid(item)) return false;
+        const sizeMatches = sources.filter((item) => {
+          if (!isSourceValid(item) || usedSourceRefs.has(item)) return false;
           const size = item.thumbnail.getSize();
           return Math.abs(size.width - displayWidth) <= 4
             && Math.abs(size.height - displayHeight) <= 4;
         });
+        if (sizeMatches.length === 1) [source] = sizeMatches;
       }
 
       // 不匹配就不使用——宁可走 fallback，也不把别的屏的图贴到这块屏。
@@ -1376,6 +1379,9 @@ Write-Output ("$($bounds.Width)x$($bounds.Height)")
       'SCREENSHOTS:save',
       async (e, buffer: Buffer, data: ScreenshotsData) => {
         if (this.captureSettled) return;
+        // 保存跨文件选择与写入两次异步，期间可能已开始新一轮截图。
+        // 记录开始时的代次，回传结果/关窗前核对，避免旧保存结束新一轮。
+        const saveSeq = this.captureSeq;
         this.saveSeq += 1;
         const saveToken = this.saveSeq;
         this.logger(
@@ -1437,7 +1443,8 @@ Write-Output ("$($bounds.Width)x$($bounds.Height)")
           this.logger('[Save] showSaveDialog failed:', err);
         }
 
-        if (win.isDestroyed()) {
+        // 文件选择期间可能已开始新一轮截图：旧保存不再回传结果或关闭窗口。
+        if (saveSeq !== this.captureSeq || this.captureSettled || win.isDestroyed()) {
           this.emit('afterSave', new Event(), buffer, data, false);
           notifyResult(false);
           return;
@@ -1457,9 +1464,13 @@ Write-Output ("$($bounds.Width)x$($bounds.Height)")
           notifyResult(false);
           return;
         }
+        // 写文件期间可能已开始新一轮：只结束保存开始时那一轮，且不回传旧结果。
+        if (saveSeq !== this.captureSeq || this.captureSettled) {
+          return;
+        }
         this.emit('afterSave', new Event(), buffer, data, true);
         notifyResult(true);
-        this.endCapture(this.captureSeq);
+        this.endCapture(saveSeq);
       },
     );
 
