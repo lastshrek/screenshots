@@ -1512,11 +1512,13 @@ var Screenshots = /** @class */ (function (_super) {
                         notifyResult(false);
                         return [2 /*return*/];
                     case 8:
-                        // 写文件期间可能已开始新一轮：只结束保存开始时那一轮，且不回传旧结果。
+                        // 文件已落盘，无论代次是否变化都要通知上层保存成功（桌面端靠
+                        // afterSave(true) 提示用户），否则界面看不到成功反馈。
+                        this.emit('afterSave', new event_1.default(), buffer, data, true);
+                        // 写文件期间可能已开始新一轮：不回传旧渲染端，也不结束新一轮截图。
                         if (saveSeq !== this.captureSeq || this.captureSettled) {
                             return [2 /*return*/];
                         }
-                        this.emit('afterSave', new event_1.default(), buffer, data, true);
                         notifyResult(true);
                         this.endCapture(saveSeq);
                         return [2 /*return*/];
