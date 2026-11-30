@@ -12,13 +12,19 @@ export interface Display {
   height: number
 }
 
-export default function App(): JSX.Element {
+export interface SaveResult {
+  token: number
+  isSaved: boolean
+}
+
+export default function App (): JSX.Element {
   const [url, setUrl] = useState<string | undefined>(undefined)
   const [width, setWidth] = useState(window.innerWidth)
   const [height, setHeight] = useState(window.innerHeight)
   const [display, setDisplay] = useState<Display | undefined>(undefined)
   const [lang, setLang] = useState<Lang | undefined>(undefined)
   const [syncedBounds, setSyncedBounds] = useState<Bounds | null>(null)
+  const [saveResult, setSaveResult] = useState<SaveResult | null>(null)
 
   const onSave = useCallback(
     async (blob: Blob | null, bounds: Bounds) => {
@@ -66,10 +72,15 @@ export default function App(): JSX.Element {
       setSyncedBounds(bounds)
     }
 
+    const onSaveResult = (result: SaveResult) => {
+      setSaveResult(result)
+    }
+
     window.screenshots.on('setLang', onSetLang)
     window.screenshots.on('capture', onCapture)
     window.screenshots.on('reset', onReset)
     window.screenshots.on('syncBounds', onSyncBounds)
+    window.screenshots.on('saveResult', onSaveResult)
     // 告诉主进程页面准备完成
     window.screenshots.ready()
     return () => {
@@ -77,6 +88,7 @@ export default function App(): JSX.Element {
       window.screenshots.off('setLang', onSetLang)
       window.screenshots.off('reset', onReset)
       window.screenshots.off('syncBounds', onSyncBounds)
+      window.screenshots.off('saveResult', onSaveResult)
     }
   }, [])
 
@@ -102,6 +114,7 @@ export default function App(): JSX.Element {
         onSave={onSave}
         onCancel={onCancel}
         onOk={onOk}
+        saveResult={saveResult}
       />
     </div>
   )

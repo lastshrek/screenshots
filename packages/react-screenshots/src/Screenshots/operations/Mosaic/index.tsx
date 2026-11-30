@@ -101,8 +101,11 @@ export default function Mosaic (): ReactElement {
         editHistory: [],
         draw
       }
+      // 单击（按下即抬起、没有 mousemove）也要留下马赛克：
+      // 这里立即入历史，后续 mousemove 只在 top 是当前项时更新，不再重复 push。
+      historyDispatcher.push(mosaicRef.current)
     },
-    [checked, size, canvasContextRef]
+    [checked, size, canvasContextRef, historyDispatcher]
   )
 
   const onMousemove = useCallback(

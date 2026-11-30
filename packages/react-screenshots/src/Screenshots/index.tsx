@@ -10,16 +10,23 @@ import { Bounds, Emiter, History } from './types'
 import useGetLoadedImage from './useGetLoadedImage'
 import zhCN, { Lang } from './zh_CN'
 
+export interface SaveResultLike {
+  token: number
+  isSaved: boolean
+}
+
 export interface ScreenshotsProps {
   url?: string
   width: number
   height: number
   lang?: Partial<Lang>
   className?: string
+  /** 保存结果回执：仅当 isSaved 为 true 时重置选区；取消/失败保留标注供重试。 */
+  saveResult?: SaveResultLike | null
   [key: string]: unknown
 }
 
-export default function Screenshots ({ url, width, height, lang, className, ...props }: ScreenshotsProps): ReactElement {
+export default function Screenshots ({ url, width, height, lang, className, saveResult, ...props }: ScreenshotsProps): ReactElement {
   const image = useGetLoadedImage(url)
   const canvasContextRef = useRef<CanvasRenderingContext2D>(null)
   const emiterRef = useRef<Emiter>({})
@@ -137,6 +144,19 @@ export default function Screenshots ({ url, width, height, lang, className, ...p
   useLayoutEffect(() => {
     reset()
   }, [url])
+
+  // 保存结果回执：文件真正写入成功后才重置选区；
+  // 取消保存或写入失败时保留选区与标注，允许用户重试。
+  const handledSaveTokenRef = useRef<number | null>(null)
+  useLayoutEffect(() => {
+    if (!saveResult || handledSaveTokenRef.current === saveResult.token) {
+      return
+    }
+    handledSaveTokenRef.current = saveResult.token
+    if (saveResult.isSaved) {
+      reset()
+    }
+  }, [saveResult])
 
   return (
     <ScreenshotsContext.Provider value={{ store, dispatcher }}>

@@ -42,6 +42,12 @@ export default class Screenshots extends Events {
     private preloadedWins;
     private preloadedViews;
     private preloadReady;
+    /** 每次截图独立代次：取消/新一轮后，旧截图的迟到结果不再弹窗。 */
+    private captureSeq;
+    /** 本次截图是否已结束（完成/取消/失败），保证只回调一次。 */
+    private captureSettled;
+    /** 保存请求序号：连续保存时回传结果要能对应到同一次请求。 */
+    private saveSeq;
     constructor(opts?: ScreenshotsOpts);
     /**
      * 预加载窗口（后台静默创建，不显示）
@@ -81,7 +87,7 @@ export default class Screenshots extends Events {
     /**
      * 结束截图
      */
-    endCapture(): Promise<void>;
+    endCapture(seq?: number): Promise<void>;
     /**
      * 清理当前截图产生的临时文件
      */

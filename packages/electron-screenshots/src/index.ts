@@ -76,6 +76,15 @@ export default class Screenshots extends Events {
 
   private preloadReady: Map<number, boolean> = new Map();
 
+  /** 每次截图独立代次：取消/新一轮后，旧截图的迟到结果不再弹窗。 */
+  private captureSeq = 0;
+
+  /** 本次截图是否已结束（完成/取消/失败），保证只回调一次。 */
+  private captureSettled = false;
+
+  /** 保存请求序号：连续保存时回传结果要能对应到同一次请求。 */
+  private saveSeq = 0;
+
   constructor(opts?: ScreenshotsOpts) {
     super();
     // 强制使用 console.log 以便调试，除非用户指定了自定义 logger
@@ -313,21 +322,27 @@ export default class Screenshots extends Events {
   public async startCapture(): Promise<void> {
     this.logger('startCapture');
     const startTime = Date.now();
+    // 每次截图开启独立代次；若上一次尚未结束，先把它标记为已结束，
+    // 避免两次截图共用回调/临时文件导致串图。
+    this.captureSeq += 1;
+    const seq = this.captureSeq;
+    this.captureSettled = false;
 
     // 检查屏幕录制权限（仅 macOS，仅做日志记录，不阻止截图）
     if (process.platform === 'darwin') {
       this.checkScreenRecordingPermission();
     }
 
-    // 注册全局 ESC 快捷键，确保能退出
+    // 注册全局 ESC 快捷键，确保能退出。处理器只负责本次截图（捕获 seq）。
     const escHandler = () => {
+      if (seq !== this.captureSeq || this.captureSettled) return;
       this.logger('Global ESC pressed, canceling capture');
       const event = new Event();
       this.emit('cancel', event);
       if (event.defaultPrevented) {
         return;
       }
-      this.endCapture();
+      this.endCapture(seq);
     };
 
     try {
@@ -353,10 +368,25 @@ export default class Screenshots extends Events {
 
     this.logger(`Capture completed in ${Date.now() - startTime}ms`);
 
+    // Esc/新一轮截图已使本次代次失效：迟到结果不再弹窗。
+    if (seq !== this.captureSeq || this.captureSettled) {
+      this.logger(`[Capture] Discarding stale capture result (seq ${seq} != ${this.captureSeq})`);
+      return;
+    }
+
     // 构建有效的截图数据
     const validCaptures = displays
       .filter((display) => captureMap.has(display.id))
       .map((display) => ({ display, url: captureMap.get(display.id)! }));
+
+    // 所有屏都采集失败：明确通知上层并结束本次截图，不留空白窗口。
+    if (validCaptures.length === 0) {
+      const event = new Event();
+      this.emit('captureFailed', event, displays);
+      this.captureSettled = true;
+      await this.endCapture(seq);
+      return;
+    }
 
     // 同步显示所有窗口（预加载窗口是同步操作）
     validCaptures.forEach((cap) => this.showWindowWithCapture(cap.display, cap.url));
@@ -555,7 +585,11 @@ export default class Screenshots extends Events {
   /**
    * 结束截图
    */
-  public async endCapture(): Promise<void> {
+  public async endCapture(seq?: number): Promise<void> {
+    // 只结束当前代次；旧代次的迟到 endCapture 不处理。
+    if (seq !== undefined && seq !== this.captureSeq) return;
+    if (this.captureSettled) return;
+    this.captureSettled = true;
     this.logger('endCapture');
 
     // 注销全局 ESC 快捷键
@@ -1108,82 +1142,75 @@ export default class Screenshots extends Events {
       this.logger('[Capture] Solution: Try disabling HDR in Windows Display Settings');
     }
 
-    // 为每个显示器匹配对应的截图源
-    // 记录已使用的 source，避免重复匹配
+    // 为每个显示器匹配对应的截图源：每块屏只用与它匹配的有效 source。
+    // 关键：不能把同一个 source 分给多块屏，也不能把空/不匹配的 source 当作有效截图。
     const usedSources = new Set<string>();
+    // 用对象引用去重：Win7 上多个 source 可能 id 相同，不能只用 id 判断。
+    const usedSourceRefs = new Set<Electron.DesktopCapturerSource>();
 
-    // 处理每个显示器的截图匹配
+    const isSourceValid = (item?: Electron.DesktopCapturerSource) => {
+      if (!item || usedSourceRefs.has(item)) return false;
+      if (item.thumbnail.isEmpty()) return false;
+      const size = item.thumbnail.getSize();
+      return size.width > 1 && size.height > 1;
+    };
+
     const processDisplay = async (display: Display) => {
-      let source;
-      if (sources.length === 1) {
-        [source] = sources;
-      } else {
-        // 优先使用 display_id 匹配（Win10/11、macOS）
-        source = sources.find(
-          (item) => !usedSources.has(item.id)
-            && item.display_id
-            && item.display_id === display.id.toString(),
-        );
+      const displayWidth = Math.round(display.width * display.scaleFactor);
+      const displayHeight = Math.round(display.height * display.scaleFactor);
+      // 按物理位置排序后的索引：与 Windows GDI 枚举出的显示器顺序一一对应。
+      const displayIndex = [...displays]
+        .sort((a, b) => (a.x - b.x) || (a.y - b.y))
+        .findIndex((item) => item.id === display.id);
+      let source: Electron.DesktopCapturerSource | undefined;
 
-        // 如果 display_id 为空（Win7/Linux），使用 source.id 中的索引匹配
-        if (!source) {
-          source = sources.find(
-            (item) => !usedSources.has(item.id)
-              && item.id.startsWith(`screen:${display.id}:`),
-          );
-        }
+      // 1. display_id 精确匹配（Win10/11、macOS）
+      source = sources.find((item) => isSourceValid(item)
+        && item.display_id
+        && item.display_id === display.id.toString());
 
-        // Win7 回退：尝试通过截图尺寸匹配
-        if (!source) {
-          const displayWidth = Math.round(display.width * display.scaleFactor);
-          const displayHeight = Math.round(display.height * display.scaleFactor);
-
-          // 尝试找尺寸匹配的 source
-          source = sources.find((item) => {
-            if (usedSources.has(item.id)) return false;
-            const size = item.thumbnail.getSize();
-            // 允许一定误差（缩放可能导致几像素差异）
-            return Math.abs(size.width - displayWidth) < 10
-              && Math.abs(size.height - displayHeight) < 10;
-          });
-
-          // 如果尺寸匹配失败，使用剩余的第一个 source
-          if (!source) {
-            source = sources.find((item) => !usedSources.has(item.id));
-          }
-
-          if (source) {
-            const size = source.thumbnail.getSize();
-            this.logger(
-              `Fallback matching: display ${display.id} (${displayWidth}x${displayHeight}) -> source ${source.id} (${size.width}x${size.height})`,
-            );
-          }
-        }
+      // 2. source.id 中的显示器索引匹配（Win7/Linux）
+      if (!source) {
+        source = sources.find((item) => isSourceValid(item)
+          && item.id.startsWith(`screen:${display.id}:`));
       }
 
+      // 3. 尺寸匹配：仅当来源数量与屏幕数量一致时按尺寸找，避免误配
+      //    允许几像素误差（缩放/混合 DPI 下可能有偏差）
+      if (!source && sources.length >= displays.length) {
+        source = sources.find((item) => {
+          if (!isSourceValid(item)) return false;
+          const size = item.thumbnail.getSize();
+          return Math.abs(size.width - displayWidth) <= 4
+            && Math.abs(size.height - displayHeight) <= 4;
+        });
+      }
+
+      // 不匹配就不使用——宁可走 fallback，也不把别的屏的图贴到这块屏。
       if (source) {
         usedSources.add(source.id);
-        // 使用临时文件代替 dataURL，避免大图片 base64 转换耗时
-        // 使用 JPEG 格式，比 PNG 快很多
+        usedSourceRefs.add(source);
         const tempDir = path.join(os.tmpdir(), 'electron-screenshots');
         fs.ensureDirSync(tempDir);
         const tempFile = path.join(tempDir, `capture-${display.id}-${Date.now()}.jpg`);
         const convertStart = Date.now();
         fs.writeFileSync(tempFile, source.thumbnail.toJPEG(90));
         this.tempFiles.add(tempFile);
-        const fileUrl = `file://${tempFile}`;
-        result.set(display.id, fileUrl);
+        result.set(display.id, `file://${tempFile}`);
         this.logger(`[Capture] ✅ Display ${display.id} -> ${source.id}, saved in ${Date.now() - convertStart}ms`);
-      } else {
-        this.logger(`[Capture] ❌ No source found for display ${display.id}`);
-        // Windows: 尝试使用原生截图作为 fallback
-        if (process.platform === 'win32') {
-          this.logger(`[Capture] Trying Windows native capture for display ${display.id}...`);
-          const nativeUrl = await this.captureDisplayWithNative(display);
-          if (nativeUrl) {
-            result.set(display.id, nativeUrl);
-            this.logger(`[Capture] ✅ Display ${display.id} captured with native method`);
-          }
+        return;
+      }
+
+      this.logger(`[Capture] ❌ No matching valid source for display ${display.id} (${displayWidth}x${displayHeight})`);
+      // Windows: 用原生采集兜底（含混合缩放、辅屏在主屏左侧的情况）
+      if (process.platform === 'win32') {
+        this.logger(`[Capture] Trying Windows native capture for display ${display.id}...`);
+        const nativeUrl = await this.captureDisplayWithNative(display, Math.max(0, displayIndex));
+        if (nativeUrl) {
+          result.set(display.id, nativeUrl);
+          this.logger(`[Capture] ✅ Display ${display.id} captured with native method`);
+        } else {
+          this.logger(`[Capture] ❌ Display ${display.id} native capture also failed`);
         }
       }
     };
@@ -1193,6 +1220,11 @@ export default class Screenshots extends Events {
       (promise, display) => promise.then(() => processDisplay(display)),
       Promise.resolve(),
     );
+
+    const failedDisplays = displays.filter((d) => !result.has(d.id));
+    if (failedDisplays.length > 0) {
+      this.logger(`[Capture] ⚠️ No image for displays: ${failedDisplays.map((d) => d.id).join(', ')}`);
+    }
 
     this.logger(`[Capture] Total captures: ${result.size}/${displays.length}`);
     this.logger(`[Capture] All captures completed in ${Date.now() - captureStart}ms`);
@@ -1204,7 +1236,10 @@ export default class Screenshots extends Events {
    * Windows 原生截图（使用 PowerShell，支持 10-bit HDR 显示器）
    * 当 desktopCapturer 无法捕获某个显示器时使用
    */
-  private async captureDisplayWithNative(display: Display): Promise<string | null> {
+  private async captureDisplayWithNative(
+    display: Display,
+    displayIndex: number,
+  ): Promise<string | null> {
     if (process.platform !== 'win32') {
       return null;
     }
@@ -1218,18 +1253,45 @@ export default class Screenshots extends Events {
       fs.ensureDirSync(tempDir);
       const tempFile = path.join(tempDir, `native-${display.id}-${Date.now()}.png`);
 
-      // 使用 PowerShell 截取指定显示器
-      // 注意：这个方法截取的是整个虚拟屏幕，需要根据显示器位置裁剪
+      // Electron 的 display.bounds 是 DIP（逻辑像素），Windows GDI CopyFromScreen
+      // 使用物理像素。混合缩放 / 辅屏在主屏左侧时必须用物理坐标，否则会截错区域。
+      // 用 PowerShell 的 GetSystemMetrics + EnumDisplayMonitors 取物理坐标，
+      // 并与 Electron 提供的 display 序号对应（按物理 left 排序后匹配）。
+      const expectedWidth = Math.max(1, Math.round(display.width * display.scaleFactor));
+      const expectedHeight = Math.max(1, Math.round(display.height * display.scaleFactor));
       const psScript = `
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-$bounds = [System.Drawing.Rectangle]::FromLTRB(${display.x}, ${display.y}, ${display.x + display.width}, ${display.y + display.height})
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class ScreenBounds {
+  [DllImport("user32.dll")] public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, EnumMonitorsDelegate lpfnEnum, IntPtr dwData);
+  public delegate bool EnumMonitorsDelegate(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+}
+"@
+$monitors = New-Object System.Collections.ArrayList
+$callback = [ScreenBounds+EnumMonitorsDelegate]{
+  param($hMonitor, $hdcMonitor, [ref]$rect, $dwData)
+  [void]$monitors.Add(@{ Left = $rect.Left; Top = $rect.Top; Width = ($rect.Right - $rect.Left); Height = ($rect.Bottom - $rect.Top) })
+  return $true
+}
+[void][ScreenBounds]::EnumDisplayMonitors([IntPtr]::Zero, [IntPtr]::Zero, $callback, [IntPtr]::Zero)
+# Electron 的 display 列表与 GDI 枚举顺序都按物理位置（left, top）排序后一一对应。
+# 同分辨率双屏不能按尺寸选（会两块都选到第一块），必须按排序后的索引选。
+$sorted = $monitors | Sort-Object Left, Top
+if ($sorted.Count -le ${displayIndex}) { throw "Monitor index ${displayIndex} out of range" }
+$target = $sorted | Select-Object -Index ${displayIndex}
+if (-not $target) { throw "No monitor bounds found" }
+$bounds = [System.Drawing.Rectangle]::FromLTRB($target.Left, $target.Top, ($target.Left + $target.Width), ($target.Top + $target.Height))
 $bitmap = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
 $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
 $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
 $bitmap.Save('${tempFile.replace(/\\/g, '\\\\')}', [System.Drawing.Imaging.ImageFormat]::Png)
 $graphics.Dispose()
 $bitmap.Dispose()
+Write-Output ("$($bounds.Width)x$($bounds.Height)")
 `;
 
       await execFileAsync('powershell', [
@@ -1237,9 +1299,25 @@ $bitmap.Dispose()
         '-NonInteractive',
         '-Command',
         psScript,
-      ], { timeout: 5000 });
+      ], { timeout: 8000 });
 
       if (fs.existsSync(tempFile)) {
+        // 校验输出尺寸：文件为空或尺寸明显不符时视为失败，避免黑屏/错图被当成截图。
+        const buffer = await fs.readFile(tempFile);
+        const image = nativeImage.createFromBuffer(buffer);
+        const size = image.getSize();
+        if (image.isEmpty() || size.width < 1 || size.height < 1) {
+          this.logger(`[Capture] Native capture returned empty image for display ${display.id}`);
+          await fs.remove(tempFile);
+          return null;
+        }
+        const tolerance = 2;
+        if (Math.abs(size.width - expectedWidth) > tolerance
+          || Math.abs(size.height - expectedHeight) > tolerance) {
+          this.logger(`[Capture] Native capture size mismatch for display ${display.id}: got ${size.width}x${size.height}, expected ${expectedWidth}x${expectedHeight}`);
+          await fs.remove(tempFile);
+          return null;
+        }
         this.tempFiles.add(tempFile);
         return `file://${tempFile}`;
       }
@@ -1260,6 +1338,8 @@ $bitmap.Dispose()
      * OK事件
      */
     ipcMain.on('SCREENSHOTS:ok', (e, buffer: Buffer, data: ScreenshotsData) => {
+      // 取消/已结束后迟到的点击不再回调，保证一次截图只完成一次。
+      if (this.captureSettled) return;
       this.logger(
         'SCREENSHOTS:ok buffer.length %d, data: %o',
         buffer.length,
@@ -1272,12 +1352,13 @@ $bitmap.Dispose()
         return;
       }
       clipboard.writeImage(nativeImage.createFromBuffer(buffer));
-      this.endCapture();
+      this.endCapture(this.captureSeq);
     });
     /**
      * CANCEL事件
      */
     ipcMain.on('SCREENSHOTS:cancel', () => {
+      if (this.captureSettled) return;
       this.logger('SCREENSHOTS:cancel');
 
       const event = new Event();
@@ -1285,7 +1366,7 @@ $bitmap.Dispose()
       if (event.defaultPrevented) {
         return;
       }
-      this.endCapture();
+      this.endCapture(this.captureSeq);
     });
 
     /**
@@ -1294,6 +1375,9 @@ $bitmap.Dispose()
     ipcMain.on(
       'SCREENSHOTS:save',
       async (e, buffer: Buffer, data: ScreenshotsData) => {
+        if (this.captureSettled) return;
+        this.saveSeq += 1;
+        const saveToken = this.saveSeq;
         this.logger(
           'SCREENSHOTS:save buffer.length %d, data: %o',
           buffer.length,
@@ -1313,7 +1397,16 @@ $bitmap.Dispose()
           }
         });
 
-        if (!win) {
+        const notifyResult = (isSaved: boolean) => {
+          // 回传渲染进程：成功才重置选区；取消/失败保留选区与标注供重试。
+          if (!e.sender.isDestroyed()) {
+            e.sender.send('SCREENSHOTS:saveResult', { token: saveToken, isSaved });
+          }
+        };
+
+        if (!win || win.isDestroyed()) {
+          this.emit('afterSave', new Event(), buffer, data, false);
+          notifyResult(false);
           return;
         }
 
@@ -1328,28 +1421,45 @@ $bitmap.Dispose()
 
         win.setAlwaysOnTop(false);
 
-        const { canceled, filePath } = await dialog.showSaveDialog(win, {
-          defaultPath: `${year}${month}${date}${hours}${minutes}${seconds}${milliseconds}.png`,
-          filters: [
-            { name: 'Image (png)', extensions: ['png'] },
-            { name: 'All Files', extensions: ['*'] },
-          ],
-        });
-
-        if (!win) {
-          this.emit('afterSave', new Event(), buffer, data, false); // isSaved = false
-          return;
+        let canceled = true;
+        let filePath: string | undefined;
+        try {
+          const result = await dialog.showSaveDialog(win, {
+            defaultPath: `${year}${month}${date}${hours}${minutes}${seconds}${milliseconds}.png`,
+            filters: [
+              { name: 'Image (png)', extensions: ['png'] },
+              { name: 'All Files', extensions: ['*'] },
+            ],
+          });
+          canceled = result.canceled;
+          filePath = result.filePath;
+        } catch (err) {
+          this.logger('[Save] showSaveDialog failed:', err);
         }
 
+        if (win.isDestroyed()) {
+          this.emit('afterSave', new Event(), buffer, data, false);
+          notifyResult(false);
+          return;
+        }
         win.setAlwaysOnTop(true);
         if (canceled || !filePath) {
-          this.emit('afterSave', new Event(), buffer, data, false); // isSaved = false
+          this.emit('afterSave', new Event(), buffer, data, false);
+          notifyResult(false);
           return;
         }
 
-        await fs.writeFile(filePath, buffer as Uint8Array);
-        this.emit('afterSave', new Event(), buffer, data, true); // isSaved = true
-        this.endCapture();
+        try {
+          await fs.writeFile(filePath, buffer as Uint8Array);
+        } catch (err) {
+          this.logger('[Save] write file failed:', err);
+          this.emit('afterSave', new Event(), buffer, data, false);
+          notifyResult(false);
+          return;
+        }
+        this.emit('afterSave', new Event(), buffer, data, true);
+        notifyResult(true);
+        this.endCapture(this.captureSeq);
       },
     );
 

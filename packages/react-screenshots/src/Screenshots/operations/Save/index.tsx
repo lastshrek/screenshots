@@ -4,7 +4,6 @@ import useStore from '../../hooks/useStore'
 import useCall from '../../hooks/useCall'
 import useCanvasContextRef from '../../hooks/useCanvasContextRef'
 import useHistory from '../../hooks/useHistory'
-import useReset from '../../hooks/useReset'
 import ScreenshotsButton from '../../ScreenshotsButton'
 
 export default function Save (): ReactElement {
@@ -12,7 +11,6 @@ export default function Save (): ReactElement {
   const canvasContextRef = useCanvasContextRef()
   const [, historyDispatcher] = useHistory()
   const call = useCall()
-  const reset = useReset()
 
   const onClick = useCallback(() => {
     historyDispatcher.clearSelect()
@@ -27,11 +25,12 @@ export default function Save (): ReactElement {
         history,
         bounds
       }).then(blob => {
+        // 不在此处 reset：主进程保存对话框与写文件是异步的，
+        // 只有收到 saveResult(isSaved=true) 后才由 Screenshots 重置选区。
         call('onSave', blob, bounds)
-        reset()
       })
     })
-  }, [canvasContextRef, historyDispatcher, image, width, height, history, bounds, call, reset])
+  }, [canvasContextRef, historyDispatcher, image, width, height, history, bounds, call])
 
   return <ScreenshotsButton title={lang.operation_save_title} icon='icon-save' onClick={onClick} />
 }

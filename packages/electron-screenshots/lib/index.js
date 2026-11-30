@@ -109,6 +109,12 @@ var Screenshots = /** @class */ (function (_super) {
         _this.preloadedWins = new Map();
         _this.preloadedViews = new Map();
         _this.preloadReady = new Map();
+        /** 每次截图独立代次：取消/新一轮后，旧截图的迟到结果不再弹窗。 */
+        _this.captureSeq = 0;
+        /** 本次截图是否已结束（完成/取消/失败），保证只回调一次。 */
+        _this.captureSettled = false;
+        /** 保存请求序号：连续保存时回传结果要能对应到同一次请求。 */
+        _this.saveSeq = 0;
         // 缓存的截图源，避免多显示器时重复调用 desktopCapturer
         _this.cachedSources = null;
         _this.cachedSourcesTime = 0;
@@ -364,25 +370,32 @@ var Screenshots = /** @class */ (function (_super) {
      */
     Screenshots.prototype.startCapture = function () {
         return __awaiter(this, void 0, void 0, function () {
-            var startTime, escHandler, registered, displays, captureMap, validCaptures, cursorPoint, focusDisplay, focusWin;
+            var startTime, seq, escHandler, registered, displays, captureMap, validCaptures, event_2, cursorPoint, focusDisplay, focusWin;
             var _this = this;
             return __generator(this, function (_a) {
                 switch (_a.label) {
                     case 0:
                         this.logger('startCapture');
                         startTime = Date.now();
+                        // 每次截图开启独立代次；若上一次尚未结束，先把它标记为已结束，
+                        // 避免两次截图共用回调/临时文件导致串图。
+                        this.captureSeq += 1;
+                        seq = this.captureSeq;
+                        this.captureSettled = false;
                         // 检查屏幕录制权限（仅 macOS，仅做日志记录，不阻止截图）
                         if (process.platform === 'darwin') {
                             this.checkScreenRecordingPermission();
                         }
                         escHandler = function () {
+                            if (seq !== _this.captureSeq || _this.captureSettled)
+                                return;
                             _this.logger('Global ESC pressed, canceling capture');
                             var event = new event_1.default();
                             _this.emit('cancel', event);
                             if (event.defaultPrevented) {
                                 return;
                             }
-                            _this.endCapture();
+                            _this.endCapture(seq);
                         };
                         try {
                             registered = electron_1.globalShortcut.register('Escape', escHandler);
@@ -404,9 +417,23 @@ var Screenshots = /** @class */ (function (_super) {
                     case 1:
                         captureMap = (_a.sent())[0];
                         this.logger("Capture completed in ".concat(Date.now() - startTime, "ms"));
+                        // Esc/新一轮截图已使本次代次失效：迟到结果不再弹窗。
+                        if (seq !== this.captureSeq || this.captureSettled) {
+                            this.logger("[Capture] Discarding stale capture result (seq ".concat(seq, " != ").concat(this.captureSeq, ")"));
+                            return [2 /*return*/];
+                        }
                         validCaptures = displays
                             .filter(function (display) { return captureMap.has(display.id); })
                             .map(function (display) { return ({ display: display, url: captureMap.get(display.id) }); });
+                        if (!(validCaptures.length === 0)) return [3 /*break*/, 3];
+                        event_2 = new event_1.default();
+                        this.emit('captureFailed', event_2, displays);
+                        this.captureSettled = true;
+                        return [4 /*yield*/, this.endCapture(seq)];
+                    case 2:
+                        _a.sent();
+                        return [2 /*return*/];
+                    case 3:
                         // 同步显示所有窗口（预加载窗口是同步操作）
                         validCaptures.forEach(function (cap) { return _this.showWindowWithCapture(cap.display, cap.url); });
                         cursorPoint = electron_1.screen.getCursorScreenPoint();
@@ -604,12 +631,18 @@ var Screenshots = /** @class */ (function (_super) {
     /**
      * 结束截图
      */
-    Screenshots.prototype.endCapture = function () {
+    Screenshots.prototype.endCapture = function (seq) {
         return __awaiter(this, void 0, void 0, function () {
             var _this = this;
             return __generator(this, function (_a) {
                 switch (_a.label) {
                     case 0:
+                        // 只结束当前代次；旧代次的迟到 endCapture 不处理。
+                        if (seq !== undefined && seq !== this.captureSeq)
+                            return [2 /*return*/];
+                        if (this.captureSettled)
+                            return [2 /*return*/];
+                        this.captureSettled = true;
                         this.logger('endCapture');
                         // 注销全局 ESC 快捷键
                         try {
@@ -1080,7 +1113,7 @@ var Screenshots = /** @class */ (function (_super) {
      */
     Screenshots.prototype.captureAllDisplays = function (displays) {
         return __awaiter(this, void 0, void 0, function () {
-            var captureStart, result, safeScale, rawMaxWidth, rawMaxHeight, maxWidth, maxHeight, sources, maxRetries, retryDelay, attemptCapture, delay, success, usedSources, processDisplay;
+            var captureStart, result, safeScale, rawMaxWidth, rawMaxHeight, maxWidth, maxHeight, sources, maxRetries, retryDelay, attemptCapture, delay, success, usedSources, usedSourceRefs, isSourceValid, processDisplay, failedDisplays;
             var _this = this;
             return __generator(this, function (_a) {
                 switch (_a.label) {
@@ -1186,72 +1219,73 @@ var Screenshots = /** @class */ (function (_super) {
                             this.logger('[Capture] Solution: Try disabling HDR in Windows Display Settings');
                         }
                         usedSources = new Set();
+                        usedSourceRefs = new Set();
+                        isSourceValid = function (item) {
+                            if (!item || usedSourceRefs.has(item))
+                                return false;
+                            if (item.thumbnail.isEmpty())
+                                return false;
+                            var size = item.thumbnail.getSize();
+                            return size.width > 1 && size.height > 1;
+                        };
                         processDisplay = function (display) { return __awaiter(_this, void 0, void 0, function () {
-                            var source, displayWidth_1, displayHeight_1, size, tempDir, tempFile, convertStart, fileUrl, nativeUrl;
+                            var displayWidth, displayHeight, displayIndex, source, tempDir, tempFile, convertStart, nativeUrl;
                             return __generator(this, function (_a) {
                                 switch (_a.label) {
                                     case 0:
-                                        if (sources.length === 1) {
-                                            source = sources[0];
+                                        displayWidth = Math.round(display.width * display.scaleFactor);
+                                        displayHeight = Math.round(display.height * display.scaleFactor);
+                                        displayIndex = __spreadArray([], displays, true).sort(function (a, b) { return (a.x - b.x) || (a.y - b.y); })
+                                            .findIndex(function (item) { return item.id === display.id; });
+                                        // 1. display_id 精确匹配（Win10/11、macOS）
+                                        source = sources.find(function (item) { return isSourceValid(item)
+                                            && item.display_id
+                                            && item.display_id === display.id.toString(); });
+                                        // 2. source.id 中的显示器索引匹配（Win7/Linux）
+                                        if (!source) {
+                                            source = sources.find(function (item) { return isSourceValid(item)
+                                                && item.id.startsWith("screen:".concat(display.id, ":")); });
                                         }
-                                        else {
-                                            // 优先使用 display_id 匹配（Win10/11、macOS）
-                                            source = sources.find(function (item) { return !usedSources.has(item.id)
-                                                && item.display_id
-                                                && item.display_id === display.id.toString(); });
-                                            // 如果 display_id 为空（Win7/Linux），使用 source.id 中的索引匹配
-                                            if (!source) {
-                                                source = sources.find(function (item) { return !usedSources.has(item.id)
-                                                    && item.id.startsWith("screen:".concat(display.id, ":")); });
-                                            }
-                                            // Win7 回退：尝试通过截图尺寸匹配
-                                            if (!source) {
-                                                displayWidth_1 = Math.round(display.width * display.scaleFactor);
-                                                displayHeight_1 = Math.round(display.height * display.scaleFactor);
-                                                // 尝试找尺寸匹配的 source
-                                                source = sources.find(function (item) {
-                                                    if (usedSources.has(item.id))
-                                                        return false;
-                                                    var size = item.thumbnail.getSize();
-                                                    // 允许一定误差（缩放可能导致几像素差异）
-                                                    return Math.abs(size.width - displayWidth_1) < 10
-                                                        && Math.abs(size.height - displayHeight_1) < 10;
-                                                });
-                                                // 如果尺寸匹配失败，使用剩余的第一个 source
-                                                if (!source) {
-                                                    source = sources.find(function (item) { return !usedSources.has(item.id); });
-                                                }
-                                                if (source) {
-                                                    size = source.thumbnail.getSize();
-                                                    this.logger("Fallback matching: display ".concat(display.id, " (").concat(displayWidth_1, "x").concat(displayHeight_1, ") -> source ").concat(source.id, " (").concat(size.width, "x").concat(size.height, ")"));
-                                                }
-                                            }
+                                        // 3. 尺寸匹配：仅当来源数量与屏幕数量一致时按尺寸找，避免误配
+                                        //    允许几像素误差（缩放/混合 DPI 下可能有偏差）
+                                        if (!source && sources.length >= displays.length) {
+                                            source = sources.find(function (item) {
+                                                if (!isSourceValid(item))
+                                                    return false;
+                                                var size = item.thumbnail.getSize();
+                                                return Math.abs(size.width - displayWidth) <= 4
+                                                    && Math.abs(size.height - displayHeight) <= 4;
+                                            });
                                         }
-                                        if (!source) return [3 /*break*/, 1];
-                                        usedSources.add(source.id);
-                                        tempDir = path_1.default.join(os_1.default.tmpdir(), 'electron-screenshots');
-                                        fs_extra_1.default.ensureDirSync(tempDir);
-                                        tempFile = path_1.default.join(tempDir, "capture-".concat(display.id, "-").concat(Date.now(), ".jpg"));
-                                        convertStart = Date.now();
-                                        fs_extra_1.default.writeFileSync(tempFile, source.thumbnail.toJPEG(90));
-                                        this.tempFiles.add(tempFile);
-                                        fileUrl = "file://".concat(tempFile);
-                                        result.set(display.id, fileUrl);
-                                        this.logger("[Capture] \u2705 Display ".concat(display.id, " -> ").concat(source.id, ", saved in ").concat(Date.now() - convertStart, "ms"));
-                                        return [3 /*break*/, 3];
-                                    case 1:
-                                        this.logger("[Capture] \u274C No source found for display ".concat(display.id));
-                                        if (!(process.platform === 'win32')) return [3 /*break*/, 3];
+                                        // 不匹配就不使用——宁可走 fallback，也不把别的屏的图贴到这块屏。
+                                        if (source) {
+                                            usedSources.add(source.id);
+                                            usedSourceRefs.add(source);
+                                            tempDir = path_1.default.join(os_1.default.tmpdir(), 'electron-screenshots');
+                                            fs_extra_1.default.ensureDirSync(tempDir);
+                                            tempFile = path_1.default.join(tempDir, "capture-".concat(display.id, "-").concat(Date.now(), ".jpg"));
+                                            convertStart = Date.now();
+                                            fs_extra_1.default.writeFileSync(tempFile, source.thumbnail.toJPEG(90));
+                                            this.tempFiles.add(tempFile);
+                                            result.set(display.id, "file://".concat(tempFile));
+                                            this.logger("[Capture] \u2705 Display ".concat(display.id, " -> ").concat(source.id, ", saved in ").concat(Date.now() - convertStart, "ms"));
+                                            return [2 /*return*/];
+                                        }
+                                        this.logger("[Capture] \u274C No matching valid source for display ".concat(display.id, " (").concat(displayWidth, "x").concat(displayHeight, ")"));
+                                        if (!(process.platform === 'win32')) return [3 /*break*/, 2];
                                         this.logger("[Capture] Trying Windows native capture for display ".concat(display.id, "..."));
-                                        return [4 /*yield*/, this.captureDisplayWithNative(display)];
-                                    case 2:
+                                        return [4 /*yield*/, this.captureDisplayWithNative(display, Math.max(0, displayIndex))];
+                                    case 1:
                                         nativeUrl = _a.sent();
                                         if (nativeUrl) {
                                             result.set(display.id, nativeUrl);
                                             this.logger("[Capture] \u2705 Display ".concat(display.id, " captured with native method"));
                                         }
-                                        _a.label = 3;
-                                    case 3: return [2 /*return*/];
+                                        else {
+                                            this.logger("[Capture] \u274C Display ".concat(display.id, " native capture also failed"));
+                                        }
+                                        _a.label = 2;
+                                    case 2: return [2 /*return*/];
                                 }
                             });
                         }); };
@@ -1260,6 +1294,10 @@ var Screenshots = /** @class */ (function (_super) {
                     case 9:
                         // 串行处理每个显示器（需要等待 native fallback）
                         _a.sent();
+                        failedDisplays = displays.filter(function (d) { return !result.has(d.id); });
+                        if (failedDisplays.length > 0) {
+                            this.logger("[Capture] \u26A0\uFE0F No image for displays: ".concat(failedDisplays.map(function (d) { return d.id; }).join(', ')));
+                        }
                         this.logger("[Capture] Total captures: ".concat(result.size, "/").concat(displays.length));
                         this.logger("[Capture] All captures completed in ".concat(Date.now() - captureStart, "ms"));
                         this.logger('[Capture] =============================================');
@@ -1272,9 +1310,9 @@ var Screenshots = /** @class */ (function (_super) {
      * Windows 原生截图（使用 PowerShell，支持 10-bit HDR 显示器）
      * 当 desktopCapturer 无法捕获某个显示器时使用
      */
-    Screenshots.prototype.captureDisplayWithNative = function (display) {
+    Screenshots.prototype.captureDisplayWithNative = function (display, displayIndex) {
         return __awaiter(this, void 0, void 0, function () {
-            var execFile, promisify, execFileAsync, tempDir, tempFile, psScript, err_5;
+            var execFile, promisify, execFileAsync, tempDir, tempFile, expectedWidth, expectedHeight, psScript, buffer, image, size, tolerance, err_5;
             return __generator(this, function (_a) {
                 switch (_a.label) {
                     case 0:
@@ -1283,7 +1321,7 @@ var Screenshots = /** @class */ (function (_super) {
                         }
                         _a.label = 1;
                     case 1:
-                        _a.trys.push([1, 5, , 6]);
+                        _a.trys.push([1, 11, , 12]);
                         return [4 /*yield*/, Promise.resolve().then(function () { return __importStar(require('child_process')); })];
                     case 2:
                         execFile = (_a.sent()).execFile;
@@ -1294,26 +1332,49 @@ var Screenshots = /** @class */ (function (_super) {
                         tempDir = path_1.default.join(os_1.default.tmpdir(), 'electron-screenshots');
                         fs_extra_1.default.ensureDirSync(tempDir);
                         tempFile = path_1.default.join(tempDir, "native-".concat(display.id, "-").concat(Date.now(), ".png"));
-                        psScript = "\nAdd-Type -AssemblyName System.Windows.Forms\nAdd-Type -AssemblyName System.Drawing\n$bounds = [System.Drawing.Rectangle]::FromLTRB(".concat(display.x, ", ").concat(display.y, ", ").concat(display.x + display.width, ", ").concat(display.y + display.height, ")\n$bitmap = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)\n$graphics = [System.Drawing.Graphics]::FromImage($bitmap)\n$graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)\n$bitmap.Save('").concat(tempFile.replace(/\\/g, '\\\\'), "', [System.Drawing.Imaging.ImageFormat]::Png)\n$graphics.Dispose()\n$bitmap.Dispose()\n");
+                        expectedWidth = Math.max(1, Math.round(display.width * display.scaleFactor));
+                        expectedHeight = Math.max(1, Math.round(display.height * display.scaleFactor));
+                        psScript = "\nAdd-Type -AssemblyName System.Windows.Forms\nAdd-Type -AssemblyName System.Drawing\nAdd-Type @\"\nusing System;\nusing System.Runtime.InteropServices;\npublic class ScreenBounds {\n  [DllImport(\"user32.dll\")] public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, EnumMonitorsDelegate lpfnEnum, IntPtr dwData);\n  public delegate bool EnumMonitorsDelegate(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);\n  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }\n}\n\"@\n$monitors = New-Object System.Collections.ArrayList\n$callback = [ScreenBounds+EnumMonitorsDelegate]{\n  param($hMonitor, $hdcMonitor, [ref]$rect, $dwData)\n  [void]$monitors.Add(@{ Left = $rect.Left; Top = $rect.Top; Width = ($rect.Right - $rect.Left); Height = ($rect.Bottom - $rect.Top) })\n  return $true\n}\n[void][ScreenBounds]::EnumDisplayMonitors([IntPtr]::Zero, [IntPtr]::Zero, $callback, [IntPtr]::Zero)\n# Electron \u7684 display \u5217\u8868\u4E0E GDI \u679A\u4E3E\u987A\u5E8F\u90FD\u6309\u7269\u7406\u4F4D\u7F6E\uFF08left, top\uFF09\u6392\u5E8F\u540E\u4E00\u4E00\u5BF9\u5E94\u3002\n# \u540C\u5206\u8FA8\u7387\u53CC\u5C4F\u4E0D\u80FD\u6309\u5C3A\u5BF8\u9009\uFF08\u4F1A\u4E24\u5757\u90FD\u9009\u5230\u7B2C\u4E00\u5757\uFF09\uFF0C\u5FC5\u987B\u6309\u6392\u5E8F\u540E\u7684\u7D22\u5F15\u9009\u3002\n$sorted = $monitors | Sort-Object Left, Top\nif ($sorted.Count -le ".concat(displayIndex, ") { throw \"Monitor index ").concat(displayIndex, " out of range\" }\n$target = $sorted | Select-Object -Index ").concat(displayIndex, "\nif (-not $target) { throw \"No monitor bounds found\" }\n$bounds = [System.Drawing.Rectangle]::FromLTRB($target.Left, $target.Top, ($target.Left + $target.Width), ($target.Top + $target.Height))\n$bitmap = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)\n$graphics = [System.Drawing.Graphics]::FromImage($bitmap)\n$graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)\n$bitmap.Save('").concat(tempFile.replace(/\\/g, '\\\\'), "', [System.Drawing.Imaging.ImageFormat]::Png)\n$graphics.Dispose()\n$bitmap.Dispose()\nWrite-Output (\"$($bounds.Width)x$($bounds.Height)\")\n");
                         return [4 /*yield*/, execFileAsync('powershell', [
                                 '-NoProfile',
                                 '-NonInteractive',
                                 '-Command',
                                 psScript,
-                            ], { timeout: 5000 })];
+                            ], { timeout: 8000 })];
                     case 4:
                         _a.sent();
-                        if (fs_extra_1.default.existsSync(tempFile)) {
-                            this.tempFiles.add(tempFile);
-                            return [2 /*return*/, "file://".concat(tempFile)];
-                        }
+                        if (!fs_extra_1.default.existsSync(tempFile)) return [3 /*break*/, 10];
+                        return [4 /*yield*/, fs_extra_1.default.readFile(tempFile)];
+                    case 5:
+                        buffer = _a.sent();
+                        image = electron_1.nativeImage.createFromBuffer(buffer);
+                        size = image.getSize();
+                        if (!(image.isEmpty() || size.width < 1 || size.height < 1)) return [3 /*break*/, 7];
+                        this.logger("[Capture] Native capture returned empty image for display ".concat(display.id));
+                        return [4 /*yield*/, fs_extra_1.default.remove(tempFile)];
+                    case 6:
+                        _a.sent();
+                        return [2 /*return*/, null];
+                    case 7:
+                        tolerance = 2;
+                        if (!(Math.abs(size.width - expectedWidth) > tolerance
+                            || Math.abs(size.height - expectedHeight) > tolerance)) return [3 /*break*/, 9];
+                        this.logger("[Capture] Native capture size mismatch for display ".concat(display.id, ": got ").concat(size.width, "x").concat(size.height, ", expected ").concat(expectedWidth, "x").concat(expectedHeight));
+                        return [4 /*yield*/, fs_extra_1.default.remove(tempFile)];
+                    case 8:
+                        _a.sent();
+                        return [2 /*return*/, null];
+                    case 9:
+                        this.tempFiles.add(tempFile);
+                        return [2 /*return*/, "file://".concat(tempFile)];
+                    case 10:
                         this.logger('[Capture] Native capture failed: file not created');
                         return [2 /*return*/, null];
-                    case 5:
+                    case 11:
                         err_5 = _a.sent();
                         this.logger('[Capture] Native capture error:', err_5);
                         return [2 /*return*/, null];
-                    case 6: return [2 /*return*/];
+                    case 12: return [2 /*return*/];
                 }
             });
         });
@@ -1327,6 +1388,9 @@ var Screenshots = /** @class */ (function (_super) {
          * OK事件
          */
         electron_1.ipcMain.on('SCREENSHOTS:ok', function (e, buffer, data) {
+            // 取消/已结束后迟到的点击不再回调，保证一次截图只完成一次。
+            if (_this.captureSettled)
+                return;
             _this.logger('SCREENSHOTS:ok buffer.length %d, data: %o', buffer.length, data);
             var event = new event_1.default();
             _this.emit('ok', event, buffer, data);
@@ -1334,29 +1398,35 @@ var Screenshots = /** @class */ (function (_super) {
                 return;
             }
             electron_1.clipboard.writeImage(electron_1.nativeImage.createFromBuffer(buffer));
-            _this.endCapture();
+            _this.endCapture(_this.captureSeq);
         });
         /**
          * CANCEL事件
          */
         electron_1.ipcMain.on('SCREENSHOTS:cancel', function () {
+            if (_this.captureSettled)
+                return;
             _this.logger('SCREENSHOTS:cancel');
             var event = new event_1.default();
             _this.emit('cancel', event);
             if (event.defaultPrevented) {
                 return;
             }
-            _this.endCapture();
+            _this.endCapture(_this.captureSeq);
         });
         /**
          * SAVE事件
          */
         electron_1.ipcMain.on('SCREENSHOTS:save', function (e, buffer, data) { return __awaiter(_this, void 0, void 0, function () {
-            var event, win, time, year, month, date, hours, minutes, seconds, milliseconds, _a, canceled, filePath;
+            var saveToken, event, win, notifyResult, time, year, month, date, hours, minutes, seconds, milliseconds, canceled, filePath, result, err_6, err_7;
             var _this = this;
-            return __generator(this, function (_b) {
-                switch (_b.label) {
+            return __generator(this, function (_a) {
+                switch (_a.label) {
                     case 0:
+                        if (this.captureSettled)
+                            return [2 /*return*/];
+                        this.saveSeq += 1;
+                        saveToken = this.saveSeq;
                         this.logger('SCREENSHOTS:save buffer.length %d, data: %o', buffer.length, data);
                         event = new event_1.default();
                         this.emit('save', event, buffer, data);
@@ -1368,7 +1438,15 @@ var Screenshots = /** @class */ (function (_super) {
                                 win = _this.$wins.get(id);
                             }
                         });
-                        if (!win) {
+                        notifyResult = function (isSaved) {
+                            // 回传渲染进程：成功才重置选区；取消/失败保留选区与标注供重试。
+                            if (!e.sender.isDestroyed()) {
+                                e.sender.send('SCREENSHOTS:saveResult', { token: saveToken, isSaved: isSaved });
+                            }
+                        };
+                        if (!win || win.isDestroyed()) {
+                            this.emit('afterSave', new event_1.default(), buffer, data, false);
+                            notifyResult(false);
                             return [2 /*return*/];
                         }
                         time = new Date();
@@ -1380,6 +1458,10 @@ var Screenshots = /** @class */ (function (_super) {
                         seconds = (0, padStart_1.default)(time.getSeconds(), 2, '0');
                         milliseconds = (0, padStart_1.default)(time.getMilliseconds(), 3, '0');
                         win.setAlwaysOnTop(false);
+                        canceled = true;
+                        _a.label = 1;
+                    case 1:
+                        _a.trys.push([1, 3, , 4]);
                         return [4 /*yield*/, electron_1.dialog.showSaveDialog(win, {
                                 defaultPath: "".concat(year).concat(month).concat(date).concat(hours).concat(minutes).concat(seconds).concat(milliseconds, ".png"),
                                 filters: [
@@ -1387,22 +1469,44 @@ var Screenshots = /** @class */ (function (_super) {
                                     { name: 'All Files', extensions: ['*'] },
                                 ],
                             })];
-                    case 1:
-                        _a = _b.sent(), canceled = _a.canceled, filePath = _a.filePath;
-                        if (!win) {
-                            this.emit('afterSave', new event_1.default(), buffer, data, false); // isSaved = false
+                    case 2:
+                        result = _a.sent();
+                        canceled = result.canceled;
+                        filePath = result.filePath;
+                        return [3 /*break*/, 4];
+                    case 3:
+                        err_6 = _a.sent();
+                        this.logger('[Save] showSaveDialog failed:', err_6);
+                        return [3 /*break*/, 4];
+                    case 4:
+                        if (win.isDestroyed()) {
+                            this.emit('afterSave', new event_1.default(), buffer, data, false);
+                            notifyResult(false);
                             return [2 /*return*/];
                         }
                         win.setAlwaysOnTop(true);
                         if (canceled || !filePath) {
-                            this.emit('afterSave', new event_1.default(), buffer, data, false); // isSaved = false
+                            this.emit('afterSave', new event_1.default(), buffer, data, false);
+                            notifyResult(false);
                             return [2 /*return*/];
                         }
+                        _a.label = 5;
+                    case 5:
+                        _a.trys.push([5, 7, , 8]);
                         return [4 /*yield*/, fs_extra_1.default.writeFile(filePath, buffer)];
-                    case 2:
-                        _b.sent();
-                        this.emit('afterSave', new event_1.default(), buffer, data, true); // isSaved = true
-                        this.endCapture();
+                    case 6:
+                        _a.sent();
+                        return [3 /*break*/, 8];
+                    case 7:
+                        err_7 = _a.sent();
+                        this.logger('[Save] write file failed:', err_7);
+                        this.emit('afterSave', new event_1.default(), buffer, data, false);
+                        notifyResult(false);
+                        return [2 /*return*/];
+                    case 8:
+                        this.emit('afterSave', new event_1.default(), buffer, data, true);
+                        notifyResult(true);
+                        this.endCapture(this.captureSeq);
                         return [2 /*return*/];
                 }
             });
