@@ -1411,7 +1411,7 @@ Write-Output ("$($bounds.Width)x$($bounds.Height)")
         };
 
         if (!win || win.isDestroyed()) {
-          this.emit('afterSave', new Event(), buffer, data, false, saveToken);
+          this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'unavailable');
           notifyResult(false);
           return;
         }
@@ -1445,13 +1445,13 @@ Write-Output ("$($bounds.Width)x$($bounds.Height)")
 
         // 文件选择期间可能已开始新一轮截图：旧保存不再回传结果或关闭窗口。
         if (saveSeq !== this.captureSeq || this.captureSettled || win.isDestroyed()) {
-          this.emit('afterSave', new Event(), buffer, data, false, saveToken);
+          this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'unavailable');
           notifyResult(false);
           return;
         }
         win.setAlwaysOnTop(true);
         if (canceled || !filePath) {
-          this.emit('afterSave', new Event(), buffer, data, false, saveToken);
+          this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'cancelled');
           notifyResult(false);
           return;
         }
@@ -1460,7 +1460,7 @@ Write-Output ("$($bounds.Width)x$($bounds.Height)")
           await fs.writeFile(filePath, buffer as Uint8Array);
         } catch (err) {
           this.logger('[Save] write file failed:', err);
-          this.emit('afterSave', new Event(), buffer, data, false, saveToken);
+          this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'failed');
           notifyResult(false);
           return;
         }

@@ -1452,7 +1452,7 @@ var Screenshots = /** @class */ (function (_super) {
                             }
                         };
                         if (!win || win.isDestroyed()) {
-                            this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken);
+                            this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'unavailable');
                             notifyResult(false);
                             return [2 /*return*/];
                         }
@@ -1488,13 +1488,13 @@ var Screenshots = /** @class */ (function (_super) {
                     case 4:
                         // 文件选择期间可能已开始新一轮截图：旧保存不再回传结果或关闭窗口。
                         if (saveSeq !== this.captureSeq || this.captureSettled || win.isDestroyed()) {
-                            this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken);
+                            this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'unavailable');
                             notifyResult(false);
                             return [2 /*return*/];
                         }
                         win.setAlwaysOnTop(true);
                         if (canceled || !filePath) {
-                            this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken);
+                            this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'cancelled');
                             notifyResult(false);
                             return [2 /*return*/];
                         }
@@ -1508,7 +1508,7 @@ var Screenshots = /** @class */ (function (_super) {
                     case 7:
                         err_7 = _a.sent();
                         this.logger('[Save] write file failed:', err_7);
-                        this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken);
+                        this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'failed');
                         notifyResult(false);
                         return [2 /*return*/];
                     case 8:
