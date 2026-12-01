@@ -1411,7 +1411,7 @@ Write-Output ("$($bounds.Width)x$($bounds.Height)")
         };
 
         if (!win || win.isDestroyed()) {
-          this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'unavailable');
+          this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'unavailable', win);
           notifyResult(false);
           return;
         }
@@ -1447,19 +1447,19 @@ Write-Output ("$($bounds.Width)x$($bounds.Height)")
 
         // 文件选择期间可能已开始新一轮截图：旧保存不再回传结果或关闭窗口。
         if (saveSeq !== this.captureSeq || this.captureSettled || win.isDestroyed()) {
-          this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'unavailable');
+          this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'unavailable', win);
           notifyResult(false);
           return;
         }
         win.setAlwaysOnTop(true);
         if (dialogFailed) {
           // 保存对话框打开失败是错误，不是用户取消。
-          this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'failed');
+          this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'failed', win);
           notifyResult(false);
           return;
         }
         if (canceled || !filePath) {
-          this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'cancelled');
+          this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'cancelled', win);
           notifyResult(false);
           return;
         }
@@ -1468,13 +1468,13 @@ Write-Output ("$($bounds.Width)x$($bounds.Height)")
           await fs.writeFile(filePath, buffer as Uint8Array);
         } catch (err) {
           this.logger('[Save] write file failed:', err);
-          this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'failed');
+          this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'failed', win);
           notifyResult(false);
           return;
         }
         // 文件已落盘，无论代次是否变化都要通知上层保存成功（桌面端靠
         // afterSave(true) 提示用户），否则界面看不到成功反馈。
-        this.emit('afterSave', new Event(), buffer, data, true, saveToken);
+        this.emit('afterSave', new Event(), buffer, data, true, saveToken, undefined, win);
         // 写文件期间可能已开始新一轮：不回传旧渲染端，也不结束新一轮截图。
         if (saveSeq !== this.captureSeq || this.captureSettled) {
           return;

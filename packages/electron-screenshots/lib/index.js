@@ -1452,7 +1452,7 @@ var Screenshots = /** @class */ (function (_super) {
                             }
                         };
                         if (!win || win.isDestroyed()) {
-                            this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'unavailable');
+                            this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'unavailable', win);
                             notifyResult(false);
                             return [2 /*return*/];
                         }
@@ -1490,19 +1490,19 @@ var Screenshots = /** @class */ (function (_super) {
                     case 4:
                         // 文件选择期间可能已开始新一轮截图：旧保存不再回传结果或关闭窗口。
                         if (saveSeq !== this.captureSeq || this.captureSettled || win.isDestroyed()) {
-                            this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'unavailable');
+                            this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'unavailable', win);
                             notifyResult(false);
                             return [2 /*return*/];
                         }
                         win.setAlwaysOnTop(true);
                         if (dialogFailed) {
                             // 保存对话框打开失败是错误，不是用户取消。
-                            this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'failed');
+                            this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'failed', win);
                             notifyResult(false);
                             return [2 /*return*/];
                         }
                         if (canceled || !filePath) {
-                            this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'cancelled');
+                            this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'cancelled', win);
                             notifyResult(false);
                             return [2 /*return*/];
                         }
@@ -1516,13 +1516,13 @@ var Screenshots = /** @class */ (function (_super) {
                     case 7:
                         err_7 = _a.sent();
                         this.logger('[Save] write file failed:', err_7);
-                        this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'failed');
+                        this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'failed', win);
                         notifyResult(false);
                         return [2 /*return*/];
                     case 8:
                         // 文件已落盘，无论代次是否变化都要通知上层保存成功（桌面端靠
                         // afterSave(true) 提示用户），否则界面看不到成功反馈。
-                        this.emit('afterSave', new event_1.default(), buffer, data, true, saveToken);
+                        this.emit('afterSave', new event_1.default(), buffer, data, true, saveToken, undefined, win);
                         // 写文件期间可能已开始新一轮：不回传旧渲染端，也不结束新一轮截图。
                         if (saveSeq !== this.captureSeq || this.captureSettled) {
                             return [2 /*return*/];
