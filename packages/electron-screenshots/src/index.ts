@@ -1429,6 +1429,7 @@ Write-Output ("$($bounds.Width)x$($bounds.Height)")
 
         let canceled = true;
         let filePath: string | undefined;
+        let dialogFailed = false;
         try {
           const result = await dialog.showSaveDialog(win, {
             defaultPath: `${year}${month}${date}${hours}${minutes}${seconds}${milliseconds}.png`,
@@ -1440,6 +1441,7 @@ Write-Output ("$($bounds.Width)x$($bounds.Height)")
           canceled = result.canceled;
           filePath = result.filePath;
         } catch (err) {
+          dialogFailed = true;
           this.logger('[Save] showSaveDialog failed:', err);
         }
 
@@ -1450,6 +1452,12 @@ Write-Output ("$($bounds.Width)x$($bounds.Height)")
           return;
         }
         win.setAlwaysOnTop(true);
+        if (dialogFailed) {
+          // 保存对话框打开失败是错误，不是用户取消。
+          this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'failed');
+          notifyResult(false);
+          return;
+        }
         if (canceled || !filePath) {
           this.emit('afterSave', new Event(), buffer, data, false, saveToken, 'cancelled');
           notifyResult(false);

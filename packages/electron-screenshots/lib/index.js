@@ -1424,7 +1424,7 @@ var Screenshots = /** @class */ (function (_super) {
          * SAVE事件
          */
         electron_1.ipcMain.on('SCREENSHOTS:save', function (e, buffer, data) { return __awaiter(_this, void 0, void 0, function () {
-            var saveSeq, saveToken, event, win, notifyResult, time, year, month, date, hours, minutes, seconds, milliseconds, canceled, filePath, result, err_6, err_7;
+            var saveSeq, saveToken, event, win, notifyResult, time, year, month, date, hours, minutes, seconds, milliseconds, canceled, filePath, dialogFailed, result, err_6, err_7;
             var _this = this;
             return __generator(this, function (_a) {
                 switch (_a.label) {
@@ -1466,6 +1466,7 @@ var Screenshots = /** @class */ (function (_super) {
                         milliseconds = (0, padStart_1.default)(time.getMilliseconds(), 3, '0');
                         win.setAlwaysOnTop(false);
                         canceled = true;
+                        dialogFailed = false;
                         _a.label = 1;
                     case 1:
                         _a.trys.push([1, 3, , 4]);
@@ -1483,6 +1484,7 @@ var Screenshots = /** @class */ (function (_super) {
                         return [3 /*break*/, 4];
                     case 3:
                         err_6 = _a.sent();
+                        dialogFailed = true;
                         this.logger('[Save] showSaveDialog failed:', err_6);
                         return [3 /*break*/, 4];
                     case 4:
@@ -1493,6 +1495,12 @@ var Screenshots = /** @class */ (function (_super) {
                             return [2 /*return*/];
                         }
                         win.setAlwaysOnTop(true);
+                        if (dialogFailed) {
+                            // 保存对话框打开失败是错误，不是用户取消。
+                            this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'failed');
+                            notifyResult(false);
+                            return [2 /*return*/];
+                        }
                         if (canceled || !filePath) {
                             this.emit('afterSave', new event_1.default(), buffer, data, false, saveToken, 'cancelled');
                             notifyResult(false);
